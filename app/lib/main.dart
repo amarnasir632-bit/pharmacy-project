@@ -50,7 +50,12 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     // فتح قاعدة البيانات مرة واحدة عند بدء التطبيق،
     // وعند اكتمال الفتح نعيد بناء الشاشة بـ setState.
-    PharmacyDb.open().then((opened) => setState(() => db = opened));
+    PharmacyDb.open().then((opened) => setState(() {
+          db = opened;
+          // الجلسة تبقى حتى الخروج اليدوي: إن سجّل أحد دخوله قبل إغلاق
+          // التطبيق ولم يخرج، يرجع مسجلاً كما كان (قرار عمار).
+          currentUser = opened.restoreSession();
+        }));
   }
 
   @override
@@ -62,23 +67,51 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!db!.hasUsers) {
       return SetupOwnerScreen(
         db: db!,
-        onCreated: (user) => setState(() => currentUser = user),
+        onCreated: (user) => setState(() {
+          db!.saveSession(user.id);
+          currentUser = user;
+        }),
       );
     }
     // لا دخول دون رقم سري.
     if (currentUser == null) {
       return LoginScreen(
         db: db!,
-        onLoggedIn: (user) => setState(() => currentUser = user),
+        onLoggedIn: (user) => setState(() {
+          db!.saveSession(user.id);
+          currentUser = user;
+        }),
       );
     }
     final user = currentUser!;
-    final screens = [
-      MedicinesScreen(db: db!),
-      SellScreen(db: db!, seller: user, onSold: () => setState(() {})),
-      ExpiryScreen(db: db!),
-      UsersScreen(db: db!, currentUser: user),
+    // التبويبات حسب الصلاحية: الكاشير بيع فقط، الصيدلي بلا تبويب مستخدمين،
+    // المالك كل شيء. والإخفاء وحده لا يكفي: منطق العمل في db.dart يتحقق أيضاً.
+    final tabs = <(NavigationDestination, Widget)>[
+      if (user.canEditMedicines)
+        (
+          const NavigationDestination(
+              icon: Icon(Icons.medication), label: 'الأدوية'),
+          MedicinesScreen(db: db!, currentUser: user),
+        ),
+      (
+        const NavigationDestination(
+            icon: Icon(Icons.point_of_sale), label: 'البيع'),
+        SellScreen(db: db!, seller: user, onSold: () => setState(() {})),
+      ),
+      if (user.canManageStock)
+        (
+          const NavigationDestination(
+              icon: Icon(Icons.event_busy), label: 'الانتهاء'),
+          ExpiryScreen(db: db!, currentUser: user),
+        ),
+      if (user.canManageUsers)
+        (
+          const NavigationDestination(
+              icon: Icon(Icons.people), label: 'المستخدمون'),
+          UsersScreen(db: db!, currentUser: user),
+        ),
     ];
+    if (tab >= tabs.length) tab = 0;
     return Scaffold(
       appBar: AppBar(
         title: Text('نظام الصيدليات — ${user.name} (${user.roleLabel})'),
@@ -87,25 +120,21 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: const Icon(Icons.logout),
             tooltip: 'تسجيل الخروج',
             onPressed: () => setState(() {
+              db!.clearSession(); // الخروج اليدوي ينهي الجلسة المحفوظة
               currentUser = null;
               tab = 0;
             }),
           ),
         ],
       ),
-      body: screens[tab],
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: tab,
-        onDestinationSelected: (i) => setState(() => tab = i),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.medication), label: 'الأدوية'),
-          NavigationDestination(
-              icon: Icon(Icons.point_of_sale), label: 'البيع'),
-          NavigationDestination(
-              icon: Icon(Icons.event_busy), label: 'الانتهاء'),
-          NavigationDestination(icon: Icon(Icons.people), label: 'المستخدمون'),
-        ],
-      ),
+      body: tabs[tab].$2,
+      bottomNavigationBar: tabs.length < 2
+          ? null
+          : NavigationBar(
+              selectedIndex: tab,
+              onDestinationSelected: (i) => setState(() => tab = i),
+              destinations: [for (final t in tabs) t.$1],
+            ),
     );
   }
 }
@@ -207,14 +236,15 @@ class _LoginScreenState extends State<LoginScreen> {
 
   void login() {
     if (selected == null) return;
-    final user = widget.db.verifyPin(selected!.id, pin.text);
-    if (user == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('الرقم السري غير صحيح')));
+    final result = widget.db.verifyPin(selected!.id, pin.text);
+    if (!result.ok) {
+      // الرسالة من منطق العمل: خطأ مع عدد المحاولات الباقية، أو قفل مؤقت.
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(result.error!)));
       pin.clear();
       return;
     }
-    widget.onLoggedIn(user);
+    widget.onLoggedIn(result.user!);
   }
 
   @override
@@ -253,7 +283,8 @@ class _LoginScreenState extends State<LoginScreen> {
 
 class ExpiryScreen extends StatefulWidget {
   final PharmacyDb db;
-  const ExpiryScreen({super.key, required this.db});
+  final AppUser currentUser;
+  const ExpiryScreen({super.key, required this.db, required this.currentUser});
   @override
   State<ExpiryScreen> createState() => _ExpiryScreenState();
 }
@@ -269,18 +300,21 @@ class _ExpiryScreenState extends State<ExpiryScreen> {
           padding: const EdgeInsets.all(12),
           child: Row(
             children: [
-              const Text('ننبّه قبل الانتهاء بـ: '),
-              DropdownButton<int>(
-                value: days,
-                items: const [
-                  DropdownMenuItem(value: 30, child: Text('30 يوماً')),
-                  DropdownMenuItem(value: 60, child: Text('60 يوماً')),
-                  DropdownMenuItem(value: 90, child: Text('90 يوماً')),
-                  DropdownMenuItem(value: 180, child: Text('180 يوماً')),
-                ],
-                onChanged: (v) =>
-                    setState(() => widget.db.expiryAlertDays = v!),
-              ),
+              Text(widget.currentUser.canChangeSettings
+                  ? 'ننبّه قبل الانتهاء بـ: '
+                  : 'ننبّه قبل الانتهاء بـ $days يوماً (يضبطها المالك)'),
+              if (widget.currentUser.canChangeSettings)
+                DropdownButton<int>(
+                  value: days,
+                  items: const [
+                    DropdownMenuItem(value: 30, child: Text('30 يوماً')),
+                    DropdownMenuItem(value: 60, child: Text('60 يوماً')),
+                    DropdownMenuItem(value: 90, child: Text('90 يوماً')),
+                    DropdownMenuItem(value: 180, child: Text('180 يوماً')),
+                  ],
+                  onChanged: (v) => setState(() => widget.db
+                      .setExpiryAlertDays(v!, actor: widget.currentUser)),
+                ),
             ],
           ),
         ),
@@ -371,8 +405,60 @@ class _UsersScreenState extends State<UsersScreen> {
     );
     if (ok != true) return;
     try {
-      widget.db.createUser(name: name.text, role: role, pin: pin.text);
+      widget.db.createUser(
+          name: name.text, role: role, pin: pin.text, actor: widget.currentUser);
       setState(() {});
+    } on StateError catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(e.message)));
+      }
+    }
+  }
+
+  /// المالك يعيد تعيين رقم سري مستخدم نسي رقمه، فيُرفع قفله أيضاً.
+  Future<void> resetPin(AppUser target) async {
+    final pin = TextEditingController();
+    final pinAgain = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('رقم سري جديد لـ${target.name}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            PinField(controller: pin, label: 'رقم سري من 4 إلى 6 أرقام'),
+            const SizedBox(height: 12),
+            PinField(controller: pinAgain, label: 'أعد كتابة الرقم السري'),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('رجوع')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('تعيين')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    if (pin.text != pinAgain.text) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('الرقمان السريان غير متطابقين')));
+      }
+      return;
+    }
+    try {
+      widget.db.resetPin(
+          actor: widget.currentUser,
+          targetUserId: target.id,
+          newPin: pin.text);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('عُيّن رقم سري جديد لـ${target.name} ورُفع قفله')));
+      }
     } on StateError catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -395,7 +481,11 @@ class _UsersScreenState extends State<UsersScreen> {
             subtitle: Text(u.roleLabel),
             trailing: u.id == widget.currentUser.id
                 ? const Chip(label: Text('أنت'))
-                : null,
+                : IconButton(
+                    icon: const Icon(Icons.lock_reset),
+                    tooltip: 'إعادة تعيين الرقم السري',
+                    onPressed: () => resetPin(u),
+                  ),
           );
         },
       ),
@@ -414,7 +504,9 @@ class _UsersScreenState extends State<UsersScreen> {
 
 class MedicinesScreen extends StatefulWidget {
   final PharmacyDb db;
-  const MedicinesScreen({super.key, required this.db});
+  final AppUser currentUser;
+  const MedicinesScreen(
+      {super.key, required this.db, required this.currentUser});
   @override
   State<MedicinesScreen> createState() => _MedicinesScreenState();
 }
@@ -456,48 +548,59 @@ class _MedicinesScreenState extends State<MedicinesScreen> {
                           '${m.publish ? '' : ' • غير منشور'}',
                         ),
                         isThreeLine: true,
-                        trailing: IconButton(
-                          icon: const Icon(Icons.add_box_outlined),
-                          tooltip: 'إدخال مخزون',
-                          onPressed: () async {
-                            await Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (_) =>
-                                    AddStockScreen(db: widget.db, medicine: m),
-                              ),
-                            );
-                            setState(() {}); // تحديث القائمة بعد الرجوع
-                          },
-                        ),
-                        onTap: () async {
-                          await Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => MedicineFormScreen(
-                                  db: widget.db, medicine: m),
-                            ),
-                          );
-                          setState(() {});
-                        },
+                        trailing: widget.currentUser.canManageStock
+                            ? IconButton(
+                                icon: const Icon(Icons.add_box_outlined),
+                                tooltip: 'إدخال مخزون',
+                                onPressed: () async {
+                                  await Navigator.push(
+                                    context,
+                                    MaterialPageRoute(
+                                      builder: (_) => AddStockScreen(
+                                          db: widget.db,
+                                          medicine: m,
+                                          currentUser: widget.currentUser),
+                                    ),
+                                  );
+                                  setState(() {}); // تحديث القائمة بعد الرجوع
+                                },
+                              )
+                            : null,
+                        onTap: widget.currentUser.canEditMedicines
+                            ? () async {
+                                await Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => MedicineFormScreen(
+                                        db: widget.db,
+                                        medicine: m,
+                                        currentUser: widget.currentUser),
+                                  ),
+                                );
+                                setState(() {});
+                              }
+                            : null,
                       );
                     },
                   ),
           ),
         ],
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        icon: const Icon(Icons.add),
-        label: const Text('دواء جديد'),
-        onPressed: () async {
-          await Navigator.push(
-            context,
-            MaterialPageRoute(
-                builder: (_) => MedicineFormScreen(db: widget.db)),
-          );
-          setState(() {});
-        },
-      ),
+      floatingActionButton: widget.currentUser.canEditMedicines
+          ? FloatingActionButton.extended(
+              icon: const Icon(Icons.add),
+              label: const Text('دواء جديد'),
+              onPressed: () async {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) => MedicineFormScreen(
+                          db: widget.db, currentUser: widget.currentUser)),
+                );
+                setState(() {});
+              },
+            )
+          : null,
     );
   }
 }
@@ -506,8 +609,10 @@ class _MedicinesScreenState extends State<MedicinesScreen> {
 
 class MedicineFormScreen extends StatefulWidget {
   final PharmacyDb db;
+  final AppUser currentUser;
   final Medicine? medicine; // فارغ = إضافة، موجود = تعديل
-  const MedicineFormScreen({super.key, required this.db, this.medicine});
+  const MedicineFormScreen(
+      {super.key, required this.db, required this.currentUser, this.medicine});
   @override
   State<MedicineFormScreen> createState() => _MedicineFormScreenState();
 }
@@ -560,7 +665,13 @@ class _MedicineFormScreenState extends State<MedicineFormScreen> {
     m.boxPrice = double.tryParse(boxPrice.text) ?? 0;
     m.stripPrice = double.tryParse(stripPrice.text); // فارغ = محسوب تلقائياً
     m.publish = publish;
-    widget.db.saveMedicine(m);
+    try {
+      widget.db.saveMedicine(m, actor: widget.currentUser);
+    } on StateError catch (e) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
+      return;
+    }
     Navigator.pop(context);
   }
 
@@ -614,7 +725,12 @@ class _MedicineFormScreenState extends State<MedicineFormScreen> {
 class AddStockScreen extends StatefulWidget {
   final PharmacyDb db;
   final Medicine medicine;
-  const AddStockScreen({super.key, required this.db, required this.medicine});
+  final AppUser currentUser;
+  const AddStockScreen(
+      {super.key,
+      required this.db,
+      required this.medicine,
+      required this.currentUser});
   @override
   State<AddStockScreen> createState() => _AddStockScreenState();
 }
@@ -643,13 +759,20 @@ class _AddStockScreenState extends State<AddStockScreen> {
           const SnackBar(content: Text('أدخل كمية بالعلب أو الشرائط')));
       return;
     }
-    widget.db.addStock(
-      medicine: widget.medicine,
-      boxes: b,
-      strips: s,
-      expiryDate: expiry?.toIso8601String().substring(0, 10),
-      batchNo: batchNo.text.trim(),
-    );
+    try {
+      widget.db.addStock(
+        medicine: widget.medicine,
+        boxes: b,
+        strips: s,
+        expiryDate: expiry?.toIso8601String().substring(0, 10),
+        batchNo: batchNo.text.trim(),
+        actor: widget.currentUser,
+      );
+    } on StateError catch (e) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
+      return;
+    }
     Navigator.pop(context);
   }
 
@@ -804,7 +927,7 @@ class _SellScreenState extends State<SellScreen> {
   void confirmSale() {
     if (cart.isEmpty) return;
     try {
-      widget.db.sell(cart, payment, soldBy: widget.seller.id);
+      widget.db.sell(cart, payment, actor: widget.seller);
       setState(cart.clear);
       widget.onSold();
       ScaffoldMessenger.of(context).showSnackBar(

@@ -196,6 +196,12 @@ class PharmacyDb {
     return PharmacyDb._(db);
   }
 
+  /// للاختبارات: تغليف قاعدة جاهزة (لتجربة ترقية بيانات قديمة مثلاً).
+  factory PharmacyDb.fromDatabase(Database db) {
+    _initSchema(db);
+    return PharmacyDb._(db);
+  }
+
   /// فتح قاعدة البيانات في مجلد مستندات التطبيق وإنشاء الجداول إن لم توجد.
   static Future<PharmacyDb> open() async {
     final dir = await getApplicationDocumentsDirectory();
@@ -460,17 +466,58 @@ class PharmacyDb {
 
   // ---------- المستخدمون والدخول بالرقم السري ----------
 
-  /// بصمة الرقم السري: نخلطه بملح عشوائي خاص بكل مستخدم ثم نشفّره بـ SHA-256.
-  /// المحفوظ في الدفتر هو "الملح:البصمة" فقط، فلا يمكن قراءة الرقم منه،
-  /// ومستخدمين بنفس الرقم تختلف بصمتاهما لأن ملح كلٍّ منهما مختلف.
-  static String hashPin(String pin, String salt) =>
+  /// عدد مرات تكرار التشفير في PBKDF2. كلما زاد صار تخمين الرقم أبطأ
+  /// على من يسرق ملف قاعدة البيانات، وصار الدخول أبطأ قليلاً علينا أيضاً
+  /// (نحو نصف ثانية). الرقم محفوظ داخل البصمة نفسها، فرفعه لاحقاً لا يكسر
+  /// الحسابات القديمة: تُرقّى بصماتها عند أول دخول ناجح.
+  static const int pinIterations = 100000;
+
+  /// محاولات خاطئة متتالية قبل القفل المؤقت، ومدة القفل.
+  static const int maxFailedAttempts = 5;
+  static const Duration lockDuration = Duration(minutes: 5);
+
+  /// بصمة الرقم السري بدالة بطيئة اسمها PBKDF2:
+  /// نخلط الرقم بملح عشوائي خاص بكل مستخدم، ثم نعيد تشفيره 100 ألف مرة.
+  /// الفكرة: الدخول الصحيح يتحمل نصف ثانية، لكن من يسرق الدفتر ويجرّب
+  /// كل أرقام 4 خانات (10 آلاف احتمال) يدفع نصف ثانية عن كل احتمال،
+  /// فيصير التخمين أياماً بدل ثوانٍ كما كان مع SHA-256 السريع وحده.
+  /// الصيغة المحفوظة: "pbkdf2:عدد التكرارات:الملح:البصمة".
+  static String hashPin(String pin, String salt,
+      {int iterations = pinIterations}) {
+    final hmac = Hmac(sha256, utf8.encode(pin));
+    // كتلة واحدة تكفي لأن بصمة SHA-256 طولها 32 بايتاً وهو ما نريده.
+    var u = hmac.convert([..._hexToBytes(salt), 0, 0, 0, 1]).bytes;
+    final out = List<int>.from(u);
+    for (var i = 1; i < iterations; i++) {
+      u = hmac.convert(u).bytes;
+      for (var j = 0; j < out.length; j++) {
+        out[j] ^= u[j];
+      }
+    }
+    return out.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  /// البصمة القديمة السريعة (SHA-256 مرة واحدة)، للتحقق من حسابات
+  /// أُنشئت قبل التشديد فقط، وتُستبدل تلقائياً عند أول دخول ناجح.
+  static String legacyHashPin(String pin, String salt) =>
       sha256.convert(utf8.encode('$salt:$pin')).toString();
+
+  static List<int> _hexToBytes(String hex) => [
+        for (var i = 0; i + 1 < hex.length; i += 2)
+          int.parse(hex.substring(i, i + 2), radix: 16),
+      ];
 
   static String _newSalt() {
     final r = Random.secure();
     return List<int>.generate(16, (_) => r.nextInt(256))
         .map((b) => b.toRadixString(16).padLeft(2, '0'))
         .join();
+  }
+
+  /// بصمة جديدة كاملة الصيغة لرقم سري، بملح جديد كل مرة.
+  static String _newPinHash(String pin) {
+    final salt = _newSalt();
+    return 'pbkdf2:$pinIterations:$salt:${hashPin(pin, salt)}';
   }
 
   /// هل يوجد مستخدمون أصلاً؟ فارغ = أول تشغيل، ننشئ حساب المالك.
@@ -487,11 +534,17 @@ class PharmacyDb {
       .toList();
 
   /// إنشاء مستخدم برقم سري من 4 إلى 6 أرقام. يرمي StateError برسالة عربية عند الخطأ.
+  /// أول مستخدم (المالك عند أول تشغيل) يُنشأ بلا فاعل، وبعدها المالك وحده يضيف.
   AppUser createUser({
     required String name,
     required String role,
     required String pin,
+    AppUser? actor,
   }) {
+    if (hasUsers) {
+      if (actor == null) throw StateError('ليست لديك صلاحية إضافة مستخدمين');
+      _require(actor.canManageUsers, 'إضافة مستخدمين');
+    }
     if (name.trim().isEmpty) throw StateError('اسم المستخدم مطلوب');
     if (!RegExp(r'^\d{4,6}$').hasMatch(pin)) {
       throw StateError('الرقم السري يجب أن يكون من 4 إلى 6 أرقام');
@@ -500,30 +553,148 @@ class PharmacyDb {
         .select('SELECT id FROM users WHERE name = ?', [name.trim()])
         .isNotEmpty;
     if (duplicate) throw StateError('يوجد مستخدم بهذا الاسم أصلاً');
-    final salt = _newSalt();
     final user = AppUser(id: newId(), name: name.trim(), role: role);
     _db.execute(
       'INSERT INTO users (id, name, role, pin_hash) VALUES (?, ?, ?, ?)',
-      [user.id, user.name, user.role, '$salt:${hashPin(pin, salt)}'],
+      [user.id, user.name, user.role, _newPinHash(pin)],
     );
     return user;
   }
 
-  /// التحقق من الرقم السري: نعيد حساب بصمة ما كتبه المستخدم بنفس الملح
-  /// ونقارنها بالمحفوظة. نرجع المستخدم إن طابقت، وفارغاً إن لم تطابق.
-  AppUser? verifyPin(String userId, String pin) {
+  /// التحقق من الرقم السري مع قفل المحاولات:
+  /// 5 أخطاء متتالية تقفل الحساب 5 دقائق، حتى لو كُتب الرقم الصحيح أثناء القفل.
+  /// الدخول الناجح يصفّر عدّاد الأخطاء، ويرقّي البصمة القديمة إلى PBKDF2 إن وجدت.
+  /// [now] للاختبارات فقط، حتى نجرّب القفل دون انتظار حقيقي.
+  LoginResult verifyPin(String userId, String pin, {DateTime? now}) {
+    final moment = now ?? DateTime.now();
     final rows = _db.select(
-        'SELECT id, name, role, pin_hash FROM users WHERE id = ?', [userId]);
-    if (rows.isEmpty) return null;
-    final stored = rows.first['pin_hash'] as String;
-    final parts = stored.split(':');
-    if (parts.length != 2) return null;
-    if (hashPin(pin, parts[0]) != parts[1]) return null;
-    return AppUser(
-      id: rows.first['id'] as String,
-      name: rows.first['name'] as String,
-      role: rows.first['role'] as String,
+        'SELECT id, name, role, pin_hash, failed_attempts, locked_until '
+        'FROM users WHERE id = ?',
+        [userId]);
+    if (rows.isEmpty) return const LoginResult.fail('المستخدم غير موجود');
+    final row = rows.first;
+
+    final lockedUntilText = row['locked_until'] as String?;
+    if (lockedUntilText != null) {
+      final lockedUntil = DateTime.parse(lockedUntilText);
+      if (moment.isBefore(lockedUntil)) {
+        final remain = lockedUntil.difference(moment);
+        final minutes = remain.inMinutes + (remain.inSeconds % 60 > 0 ? 1 : 0);
+        return LoginResult.fail(
+            'الحساب مقفل مؤقتاً لكثرة المحاولات الخاطئة. حاول بعد $minutes دقيقة');
+      }
+    }
+
+    final stored = row['pin_hash'] as String;
+    var matched = false;
+    var needsUpgrade = false;
+    if (stored.startsWith('pbkdf2:')) {
+      final parts = stored.split(':');
+      if (parts.length == 4) {
+        final iterations = int.tryParse(parts[1]) ?? pinIterations;
+        matched = hashPin(pin, parts[2], iterations: iterations) == parts[3];
+        needsUpgrade = matched && iterations < pinIterations;
+      }
+    } else {
+      // صيغة قديمة "ملح:بصمة SHA-256".
+      final parts = stored.split(':');
+      if (parts.length == 2) {
+        matched = legacyHashPin(pin, parts[0]) == parts[1];
+        needsUpgrade = matched;
+      }
+    }
+
+    if (!matched) {
+      final attempts = (row['failed_attempts'] as int) + 1;
+      if (attempts >= maxFailedAttempts) {
+        _db.execute(
+          'UPDATE users SET failed_attempts = 0, locked_until = ? WHERE id = ?',
+          [moment.add(lockDuration).toIso8601String(), userId],
+        );
+        return const LoginResult.fail(
+            'أخطأت 5 مرات. قُفل الحساب 5 دقائق، ثم حاول من جديد');
+      }
+      _db.execute('UPDATE users SET failed_attempts = ? WHERE id = ?',
+          [attempts, userId]);
+      return LoginResult.fail(
+          'الرقم السري غير صحيح. تبقى ${maxFailedAttempts - attempts} محاولات قبل القفل');
+    }
+
+    // نجاح: صفّر العدّاد والقفل، ورقِّ البصمة القديمة أو الضعيفة.
+    _db.execute(
+      'UPDATE users SET failed_attempts = 0, locked_until = NULL'
+      '${needsUpgrade ? ', pin_hash = ?' : ''} WHERE id = ?',
+      [if (needsUpgrade) _newPinHash(pin), userId],
     );
+    return LoginResult.ok(AppUser(
+      id: row['id'] as String,
+      name: row['name'] as String,
+      role: row['role'] as String,
+    ));
+  }
+
+  /// المالك يعيد تعيين الرقم السري لمستخدم آخر (نسي رقمه مثلاً)،
+  /// ويُرفع عنه القفل وعدّاد الأخطاء معاً. لا يعيد تعيين رقمه هو من هنا.
+  void resetPin({
+    required AppUser actor,
+    required String targetUserId,
+    required String newPin,
+  }) {
+    _require(actor.canManageUsers, 'إعادة تعيين الأرقام السرية');
+    if (actor.id == targetUserId) {
+      throw StateError('لا تعيد تعيين رقمك أنت من هنا');
+    }
+    if (!RegExp(r'^\d{4,6}$').hasMatch(newPin)) {
+      throw StateError('الرقم السري يجب أن يكون من 4 إلى 6 أرقام');
+    }
+    final exists = _db
+        .select('SELECT id FROM users WHERE id = ?', [targetUserId])
+        .isNotEmpty;
+    if (!exists) throw StateError('المستخدم غير موجود');
+    _db.execute(
+      'UPDATE users SET pin_hash = ?, failed_attempts = 0, locked_until = NULL '
+      'WHERE id = ?',
+      [_newPinHash(newPin), targetUserId],
+    );
+  }
+
+  // ---------- الجلسة: تبقى حتى الخروج اليدوي ----------
+
+  /// حفظ من سجّل دخوله في جدول settings، فيبقى مسجلاً بعد إغلاق التطبيق
+  /// وفتحه، حتى يضغط زر الخروج بنفسه (قرار عمار).
+  /// المقايضة الأمنية: من يمسك التلفون مفتوحاً يدخل باسم آخر من سجّل دخوله،
+  /// لذلك زر الخروج مهم عند تبديل الوردية. لا يُحفظ الرقم السري ولا بصمته هنا،
+  /// فقط رقم تعريف المستخدم.
+  void saveSession(String userId) {
+    _db.execute(
+      'INSERT INTO settings (key, value) VALUES (?, ?) '
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      ['session_user_id', userId],
+    );
+  }
+
+  /// المستخدم المسجل من جلسة سابقة، إن وجد وما زال حسابه موجوداً.
+  AppUser? restoreSession() {
+    final rows = _db.select(
+        "SELECT value FROM settings WHERE key = 'session_user_id'");
+    if (rows.isEmpty) return null;
+    final id = rows.first['value'] as String;
+    final users = _db
+        .select('SELECT id, name, role FROM users WHERE id = ?', [id]);
+    if (users.isEmpty) {
+      clearSession();
+      return null;
+    }
+    final r = users.first;
+    return AppUser(
+      id: r['id'] as String,
+      name: r['name'] as String,
+      role: r['role'] as String,
+    );
+  }
+
+  void clearSession() {
+    _db.execute("DELETE FROM settings WHERE key = 'session_user_id'");
   }
 
   // ---------- تنبيهات قرب الانتهاء ----------
@@ -536,7 +707,9 @@ class PharmacyDb {
     return int.tryParse(rows.first['value'] as String) ?? 90;
   }
 
-  set expiryAlertDays(int days) {
+  /// تغيير مدة التنبيه إعدادٌ يخص المالك وحده.
+  void setExpiryAlertDays(int days, {required AppUser actor}) {
+    _require(actor.canChangeSettings, 'تغيير الإعدادات');
     _db.execute(
       'INSERT INTO settings (key, value) VALUES (?, ?) '
       'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
